@@ -1,44 +1,36 @@
 """
-Hand Cursor Controller (v2 -- expanded gesture vocabulary + adaptive tracking)
-================================================================================
-Turns your webcam + MediaPipe hand tracking into a virtual mouse with a
-richer gesture set, tuned to avoid fatigue (no gesture requires holding
-an awkward pose for long) and to feel "adaptive" rather than fiddly.
+Hand + Eye Cursor Controller (v4 -- adds a face-scan HUD overlay)
+=====================================================================
+Two independent control modes, switched with 'm' (not run simultaneously,
+since fusing two trackers on one webcam feed would fight over the cursor
+and cost more compute for no real benefit):
 
-Gestures
---------
-  Move hand              -> move cursor (tracks index fingertip)
-  Pinch thumb+index       -> mouse down (quick pinch = click, held +
-                             moved = drag; release = mouse up / drop)
-  Pinch thumb+middle      -> right click (debounced, discrete)
-  Index+middle extended,
-  ring+pinky curled,
-  change their spacing    -> scroll (spread = scroll down, close = up)
-  Fist (fingers curled)   -> pause tracking (freeze cursor, releases any
-                             active drag) -- lets you reposition your
-                             hand without dragging the cursor with it
-  Open palm, held ~1s     -> toggle cursor control ON/OFF (no keyboard
-                             needed -- important for accessibility use)
-  Fast flick left/right   -> browser back / forward
-  Fast flick up           -> task view / mission control
+  HAND MODE (default) -- everything from v2:
+    Move hand              -> move cursor (index fingertip)
+    Pinch thumb+index       -> mouse down/up (click or drag)
+    Pinch thumb+middle      -> right click
+    Index+middle spacing    -> scroll
+    Fist                    -> pause tracking
+    Open palm held ~1s      -> toggle control on/off
+    Fast flick L/R/Up       -> back / forward / task view
 
-Keyboard fallback: 'c' also toggles control, 'q' quits.
+  EYE MODE -- gaze + blink, now with an optional face-scan HUD:
+    Press 'g' to calibrate (5-point, fullscreen dots -- look at each one).
+    After calibration, gaze moves the cursor and a blink clicks.
+    Press 's' to toggle a sci-fi "face scan" overlay (mesh + tracking
+    brackets) drawn from the same face landmarks already being used for
+    gaze -- purely cosmetic, no extra tracking or identification is done.
+    This is a genuinely different accuracy tier than hand tracking: a
+    webcam-only gaze estimate (no IR illumination like dedicated eye
+    trackers use) is coarse compared to pixel-precise hand tracking, so
+    treat this as an accessibility-focused option, not a replacement.
 
-Adaptive behavior
-------------------
-- Pinch/scroll thresholds scale with the hand's own apparent size each
-  frame (wrist-to-middle-knuckle span), so sensitivity self-adjusts as
-  your hand moves closer to or farther from the camera -- no manual
-  calibration step needed.
-- Low detection-confidence frames and physically-impossible position
-  jumps are treated as noise: the cursor freezes rather than following
-  a bad reading, instead of jittering or teleporting.
-- Losing and regaining the hand resets smoothing and gesture state
-  cleanly (no jump, no stuck drag/pause state).
+Keyboard: 'm' switch mode, 'g' calibrate (eye mode), 'c' toggle hand
+control, 's' toggle face-scan HUD (eye mode), 'q' quit.
 
 Requirements
 ------------
-    pip install opencv-python mediapipe pyautogui
+    pip install opencv-python mediapipe pyautogui numpy
 """
 
 import os
@@ -48,6 +40,7 @@ from collections import deque
 from dataclasses import dataclass
 
 import cv2
+import numpy as np
 import mediapipe as mp
 import pyautogui
 from mediapipe.tasks.python import vision as mp_vision
@@ -56,13 +49,18 @@ from mediapipe.tasks.python import BaseOptions
 pyautogui.FAILSAFE = True
 pyautogui.PAUSE = 0
 
-MODEL_FILENAME = "hand_landmarker.task"
-MODEL_URL = (
+HAND_MODEL_FILENAME = "hand_landmarker.task"
+HAND_MODEL_URL = (
     "https://storage.googleapis.com/mediapipe-models/"
     "hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"
 )
+FACE_MODEL_FILENAME = "face_landmarker.task"
+FACE_MODEL_URL = (
+    "https://storage.googleapis.com/mediapipe-models/"
+    "face_landmarker/face_landmarker/float16/1/face_landmarker.task"
+)
 
-# --- landmark indices ---
+# --- hand landmark indices ---
 WRIST = 0
 THUMB_TIP = 4
 INDEX_MCP, INDEX_PIP, INDEX_TIP = 5, 6, 8
@@ -79,35 +77,65 @@ HAND_CONNECTIONS = [
     (0, 17),
 ]
 
-# --- active zone (normalized 0-1 camera coords) mapped to full screen ---
+# --- face landmark indices (478-point mesh, includes iris) ---
+RIGHT_EYE_OUTER, RIGHT_EYE_INNER = 33, 133
+RIGHT_EYE_TOP, RIGHT_EYE_BOTTOM = 159, 145
+RIGHT_IRIS_CENTER = 468
+RIGHT_EAR_IDXS = [33, 160, 158, 133, 153, 144]
+
+LEFT_EYE_OUTER, LEFT_EYE_INNER = 263, 362
+LEFT_EYE_TOP, LEFT_EYE_BOTTOM = 386, 374
+LEFT_IRIS_CENTER = 473
+LEFT_EAR_IDXS = [362, 385, 387, 263, 373, 380]
+
+# --- active zone (normalized 0-1 camera coords) mapped to full screen -- hand mode ---
 ZONE_X_MIN, ZONE_X_MAX = 0.15, 0.85
 ZONE_Y_MIN, ZONE_Y_MAX = 0.15, 0.85
 
-SMOOTHING = 0.35                # cursor position smoothing (0=raw, 1=frozen)
-PINCH_RATIO = 0.35              # pinch threshold as a fraction of hand span (adaptive)
-SCROLL_RATIO_SENSITIVITY = 6.0  # how much a change in two-finger spacing scrolls
-RIGHT_CLICK_COOLDOWN = 0.6      # seconds between right-clicks
-OPEN_PALM_HOLD_SECONDS = 1.0    # how long to hold an open palm to toggle control
-SWIPE_MIN_DISTANCE = 0.18       # normalized distance to count as a flick
-SWIPE_MAX_WINDOW = 0.35         # seconds -- flick must happen within this window
-SWIPE_COOLDOWN = 0.8            # seconds before another swipe can fire
-MIN_CONFIDENCE = 0.7            # handedness classification confidence floor
-MAX_JUMP_PER_FRAME = 0.25       # normalized distance -- bigger jumps are treated as noise
-FINGER_EXTENDED_MARGIN = 1.05   # tip must be this much farther from wrist than the pip joint
+SMOOTHING = 0.35
+PINCH_RATIO = 0.35
+SCROLL_RATIO_SENSITIVITY = 6.0
+RIGHT_CLICK_COOLDOWN = 0.6
+OPEN_PALM_HOLD_SECONDS = 1.0
+SWIPE_MIN_DISTANCE = 0.18
+SWIPE_MAX_WINDOW = 0.35
+SWIPE_COOLDOWN = 0.8
+MIN_CONFIDENCE = 0.7
+MAX_JUMP_PER_FRAME = 0.25
+FINGER_EXTENDED_MARGIN = 1.05
+
+# --- eye mode tuning ---
+GAZE_SMOOTHING = 0.5
+CALIBRATION_POINTS_NORM = [(0.1, 0.1), (0.9, 0.1), (0.5, 0.5), (0.1, 0.9), (0.9, 0.9)]
+CALIBRATION_SECONDS_PER_POINT = 1.8
+CALIBRATION_SETTLE_SECONDS = 0.8  # ignore samples before this, let eyes settle on the dot
+EAR_BLINK_THRESHOLD = 0.19
+BLINK_MIN_CLOSED_FRAMES = 2
+BLINK_CLICK_COOLDOWN = 0.6
+
+# --- face-scan HUD tuning (purely cosmetic overlay, no new tracking) ---
+FACE_SCAN_MESH_COLOR = (255, 200, 80)      # BGR, light cyan-ish blue like the reference look
+FACE_SCAN_BRACKET_COLOR = (255, 170, 0)
+FACE_SCAN_BRACKET_MARGIN = 0.12            # extra space around face bbox, as a fraction of bbox size
+FACE_SCAN_BRACKET_LEN_FRAC = 0.18          # each corner bracket arm length, as a fraction of bbox size
+FACE_SCAN_MESH_THICKNESS = 1
+FACE_SCAN_SCAN_LINE_PERIOD = 2.2           # seconds for the sweeping scan-line to cross the face once
+
+MODE_HAND, MODE_EYE = "HAND", "EYE"
 
 
-def ensure_model_downloaded(path: str):
+def ensure_model_downloaded(path: str, url: str):
     if os.path.exists(path):
         return
-    print(f"[setup] Downloading hand tracking model to {path} ...")
+    print(f"[setup] Downloading model to {path} ...")
     try:
-        urllib.request.urlretrieve(MODEL_URL, path)
+        urllib.request.urlretrieve(url, path)
         print("[setup] Download complete.")
     except Exception as exc:
         raise RuntimeError(
-            f"Could not download the hand tracking model from {MODEL_URL}.\n"
-            f"Check your internet connection, or manually download the file "
-            f"and place it next to this script as '{MODEL_FILENAME}'.\n"
+            f"Could not download the model from {url}.\n"
+            f"Check your internet connection, or manually download it and "
+            f"place it next to this script as '{os.path.basename(path)}'.\n"
             f"Original error: {exc}"
         )
 
@@ -115,6 +143,10 @@ def ensure_model_downloaded(path: str):
 def dist(a, b):
     return ((a.x - b.x) ** 2 + (a.y - b.y) ** 2) ** 0.5
 
+
+# ============================================================================
+# HAND MODE (unchanged from v2)
+# ============================================================================
 
 @dataclass
 class HandPose:
@@ -199,13 +231,10 @@ class GestureStateMachine:
         self.open_palm_since = None
         self.open_palm_triggered = False
         self.last_scroll_dist = None
-        self.raw_history = deque(maxlen=6)  # (time, x, y) for swipe detection
+        self.raw_history = deque(maxlen=6)
         self.last_swipe_time = 0.0
-        self.last_prompt = ""
 
     def reset_on_hand_lost(self):
-        """Called when the hand disappears -- clear any state that would
-        otherwise be stale/wrong when it reappears."""
         if self.dragging:
             pyautogui.mouseUp(button="left")
         self.dragging = False
@@ -219,7 +248,6 @@ class GestureStateMachine:
         self.raw_history.append((now, raw_x, raw_y))
         if now - self.last_swipe_time < SWIPE_COOLDOWN:
             return None
-        # look for the oldest sample still within the swipe time window
         for t, x, y in self.raw_history:
             if now - t <= SWIPE_MAX_WINDOW:
                 dx, dy = raw_x - x, raw_y - y
@@ -230,12 +258,10 @@ class GestureStateMachine:
                 if abs(dx) > abs(dy):
                     return "RIGHT" if dx > 0 else "LEFT"
                 else:
-                    return "UP" if dy < 0 else None  # only care about upward flicks
+                    return "UP" if dy < 0 else None
         return None
 
     def process(self, pose: HandPose, control_enabled: bool, now: float, raw_x: float, raw_y: float):
-        """Returns (new_control_enabled, status_text_for_hud)."""
-        # --- fist: pause, release any drag, don't process other gestures ---
         if pose.is_fist:
             if self.dragging:
                 pyautogui.mouseUp(button="left")
@@ -246,7 +272,6 @@ class GestureStateMachine:
             return control_enabled, "PAUSED (fist)"
         self.paused = False
 
-        # --- open palm hold: toggle control ---
         if pose.is_open_palm:
             if self.open_palm_since is None:
                 self.open_palm_since = now
@@ -267,7 +292,6 @@ class GestureStateMachine:
 
         pinch_threshold = pose.hand_span * PINCH_RATIO
 
-        # --- pinch thumb+index: real mouse down/up (click or drag) ---
         pinched = pose.thumb_index_dist < pinch_threshold
         if pinched and not self.dragging:
             pyautogui.mouseDown(button="left")
@@ -280,13 +304,11 @@ class GestureStateMachine:
         elif self.dragging:
             return control_enabled, "DRAGGING"
 
-        # --- pinch thumb+middle: discrete right click ---
         if pose.thumb_middle_dist < pinch_threshold and (now - self.last_right_click) > RIGHT_CLICK_COOLDOWN:
             pyautogui.click(button="right")
             self.last_right_click = now
             return control_enabled, "RIGHT CLICK"
 
-        # --- scroll pose: two-finger spacing drives scroll ---
         if pose.is_scroll_pose:
             if self.last_scroll_dist is not None:
                 delta = pose.index_middle_dist - self.last_scroll_dist
@@ -298,7 +320,6 @@ class GestureStateMachine:
         else:
             self.last_scroll_dist = None
 
-        # --- swipe: fast flick while hand is open/idle ---
         swipe = self._maybe_swipe(now, raw_x, raw_y)
         if swipe == "LEFT":
             pyautogui.hotkey("alt", "left")
@@ -313,34 +334,252 @@ class GestureStateMachine:
         return control_enabled, "TRACKING"
 
 
-def main():
-    model_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), MODEL_FILENAME)
-    ensure_model_downloaded(model_path)
+# ============================================================================
+# EYE MODE
+# ============================================================================
 
-    options = mp_vision.HandLandmarkerOptions(
-        base_options=BaseOptions(model_asset_path=model_path),
-        running_mode=mp_vision.RunningMode.VIDEO,
-        num_hands=1,
-        min_hand_detection_confidence=0.6,
-        min_hand_presence_confidence=0.5,
-        min_tracking_confidence=0.5,
+def eye_aspect_ratio(landmarks, idxs):
+    p1, p2, p3, p4, p5, p6 = [landmarks[i] for i in idxs]
+    return (dist(p2, p6) + dist(p3, p5)) / (2 * dist(p1, p4) + 1e-6)
+
+
+def compute_gaze_ratio(landmarks):
+    """Average both eyes' iris position within the eye socket -> (gx, gy)
+    in a small, roughly-consistent-but-uncalibrated range. Calibration
+    maps this range to actual screen coordinates per user."""
+
+    def eye_ratio(outer_i, inner_i, top_i, bottom_i, iris_i):
+        outer, inner = landmarks[outer_i], landmarks[inner_i]
+        top, bottom = landmarks[top_i], landmarks[bottom_i]
+        iris = landmarks[iris_i]
+        hx = (iris.x - min(outer.x, inner.x)) / (abs(outer.x - inner.x) + 1e-6)
+        vy = (iris.y - min(top.y, bottom.y)) / (abs(bottom.y - top.y) + 1e-6)
+        return hx, vy
+
+    rx, ry = eye_ratio(RIGHT_EYE_OUTER, RIGHT_EYE_INNER, RIGHT_EYE_TOP, RIGHT_EYE_BOTTOM, RIGHT_IRIS_CENTER)
+    lx, ly = eye_ratio(LEFT_EYE_OUTER, LEFT_EYE_INNER, LEFT_EYE_TOP, LEFT_EYE_BOTTOM, LEFT_IRIS_CENTER)
+    return (rx + lx) / 2.0, (ry + ly) / 2.0
+
+
+def fit_gaze_affine(samples):
+    """samples: list of (gx, gy, screen_x, screen_y). Fits two linear
+    models (least squares) mapping (gx, gy, 1) -> screen_x and -> screen_y.
+    A full affine fit (vs. simple min/max scaling) also absorbs some head
+    position offset, which is why we ask for 5 points, not 2."""
+    A = np.array([[gx, gy, 1.0] for gx, gy, _, _ in samples])
+    bx = np.array([sx for _, _, sx, _ in samples])
+    by = np.array([sy for _, _, _, sy in samples])
+    coeff_x, *_ = np.linalg.lstsq(A, bx, rcond=None)
+    coeff_y, *_ = np.linalg.lstsq(A, by, rcond=None)
+    return coeff_x, coeff_y
+
+
+def apply_gaze_affine(coeff_x, coeff_y, gx, gy):
+    v = np.array([gx, gy, 1.0])
+    return float(v @ coeff_x), float(v @ coeff_y)
+
+
+class GazeSmoother:
+    def __init__(self, smoothing=GAZE_SMOOTHING):
+        self.smoothing = smoothing
+        self.sx = None
+        self.sy = None
+
+    def update(self, x, y):
+        if self.sx is None:
+            self.sx, self.sy = x, y
+        else:
+            self.sx = self.smoothing * self.sx + (1 - self.smoothing) * x
+            self.sy = self.smoothing * self.sy + (1 - self.smoothing) * y
+        return self.sx, self.sy
+
+    def reset(self):
+        self.sx = None
+        self.sy = None
+
+
+class BlinkClicker:
+    def __init__(self):
+        self.closed_frames = 0
+        self.last_click = 0.0
+
+    def update(self, ear, now):
+        if ear < EAR_BLINK_THRESHOLD:
+            self.closed_frames += 1
+            return False
+        clicked = False
+        if self.closed_frames >= BLINK_MIN_CLOSED_FRAMES and (now - self.last_click) > BLINK_CLICK_COOLDOWN:
+            pyautogui.click(button="left")
+            self.last_click = now
+            clicked = True
+        self.closed_frames = 0
+        return clicked
+
+
+def run_calibration(cap, face_landmarker, screen_w, screen_h, start_time):
+    """Fullscreen 5-point calibration. Returns (coeff_x, coeff_y) or None
+    if aborted (ESC) or too few points were captured."""
+    win = "Gaze Calibration -- look at each dot, press ESC to cancel"
+    cv2.namedWindow(win, cv2.WND_PROP_FULLSCREEN)
+    cv2.setWindowProperty(win, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
+
+    samples = []
+    for nx, ny in CALIBRATION_POINTS_NORM:
+        target_x, target_y = int(nx * screen_w), int(ny * screen_h)
+        point_samples = []
+        t0 = time.time()
+        while time.time() - t0 < CALIBRATION_SECONDS_PER_POINT:
+            ok, frame = cap.read()
+            if not ok:
+                continue
+            frame = cv2.flip(frame, 1)
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+            ts = int((time.time() - start_time) * 1000)
+            result = face_landmarker.detect_for_video(mp_image, ts)
+
+            canvas = np.full((screen_h, screen_w, 3), 30, dtype=np.uint8)
+            cv2.circle(canvas, (target_x, target_y), 22, (0, 140, 255), -1)
+            cv2.circle(canvas, (target_x, target_y), 22, (255, 255, 255), 2)
+            cv2.putText(canvas, "Look at the dot...", (40, 50),
+                        cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 2)
+            cv2.imshow(win, canvas)
+
+            if result.face_landmarks and (time.time() - t0) > CALIBRATION_SETTLE_SECONDS:
+                gx, gy = compute_gaze_ratio(result.face_landmarks[0])
+                point_samples.append((gx, gy))
+
+            if (cv2.waitKey(1) & 0xFF) == 27:  # ESC
+                cv2.destroyWindow(win)
+                return None
+
+        if point_samples:
+            arr = np.array(point_samples)
+            mgx, mgy = float(np.median(arr[:, 0])), float(np.median(arr[:, 1]))
+            samples.append((mgx, mgy, target_x, target_y))
+
+    cv2.destroyWindow(win)
+    if len(samples) < 3:
+        print("[warning] Calibration failed -- not enough valid samples. Try again with better lighting.")
+        return None
+    return fit_gaze_affine(samples)
+
+
+# ============================================================================
+# FACE-SCAN HUD (cosmetic overlay -- reuses the face landmarks that already
+# drive gaze tracking above; adds no new tracking, storage, or identification)
+# ============================================================================
+
+_FACE_MESH_CONNECTIONS = None
+
+
+def _get_face_mesh_connections():
+    """Lazily fetch MediaPipe's built-in mesh edge list (legacy solutions
+    API) so we don't have to hand-maintain a 400+ edge list ourselves."""
+    global _FACE_MESH_CONNECTIONS
+    if _FACE_MESH_CONNECTIONS is None:
+        try:
+            _FACE_MESH_CONNECTIONS = list(mp.solutions.face_mesh.FACEMESH_TESSELATION)
+        except Exception:
+            _FACE_MESH_CONNECTIONS = []
+    return _FACE_MESH_CONNECTIONS
+
+
+def draw_face_scan_overlay(frame, landmarks, w, h, elapsed):
+    """Draws a sci-fi 'face scan' HUD: a translucent mesh over the face and
+    animated tracking brackets around its bounding box. Purely visual --
+    it does not compute or store any identity/biometric embedding."""
+    xs = [lm.x * w for lm in landmarks]
+    ys = [lm.y * h for lm in landmarks]
+    x_min, x_max = min(xs), max(xs)
+    y_min, y_max = min(ys), max(ys)
+    bw, bh = x_max - x_min, y_max - y_min
+
+    x_min -= bw * FACE_SCAN_BRACKET_MARGIN
+    x_max += bw * FACE_SCAN_BRACKET_MARGIN
+    y_min -= bh * FACE_SCAN_BRACKET_MARGIN
+    y_max += bh * FACE_SCAN_BRACKET_MARGIN
+    x_min, y_min = max(0, int(x_min)), max(0, int(y_min))
+    x_max, y_max = min(w - 1, int(x_max)), min(h - 1, int(y_max))
+
+    # mesh, drawn onto an overlay and alpha-blended so it reads as a
+    # translucent scan pattern rather than a solid wireframe
+    overlay = frame.copy()
+    pts = [(int(lm.x * w), int(lm.y * h)) for lm in landmarks]
+    for a, b in _get_face_mesh_connections():
+        if a < len(pts) and b < len(pts):
+            cv2.line(overlay, pts[a], pts[b], FACE_SCAN_MESH_COLOR, FACE_SCAN_MESH_THICKNESS, cv2.LINE_AA)
+    cv2.addWeighted(overlay, 0.35, frame, 0.65, 0, dst=frame)
+
+    # corner tracking brackets, like a camera autofocus / scan-lock reticle
+    arm = int(max(bw, bh) * FACE_SCAN_BRACKET_LEN_FRAC)
+    corners = [(x_min, y_min, 1, 1), (x_max, y_min, -1, 1),
+               (x_min, y_max, 1, -1), (x_max, y_max, -1, -1)]
+    for cx, cy, dx, dy in corners:
+        cv2.line(frame, (cx, cy), (cx + dx * arm, cy), FACE_SCAN_BRACKET_COLOR, 2, cv2.LINE_AA)
+        cv2.line(frame, (cx, cy), (cx, cy + dy * arm), FACE_SCAN_BRACKET_COLOR, 2, cv2.LINE_AA)
+
+    # a slow sweeping scan-line for the "scanning in progress" feel
+    phase = (elapsed % FACE_SCAN_SCAN_LINE_PERIOD) / FACE_SCAN_SCAN_LINE_PERIOD
+    scan_y = int(y_min + phase * (y_max - y_min))
+    cv2.line(frame, (x_min, scan_y), (x_max, scan_y), FACE_SCAN_BRACKET_COLOR, 1, cv2.LINE_AA)
+
+    cv2.putText(frame, "FACE SCAN", (x_min, max(20, y_min - 10)),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.55, FACE_SCAN_BRACKET_COLOR, 2, cv2.LINE_AA)
+
+
+# ============================================================================
+# MAIN
+# ============================================================================
+
+def main():
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    hand_model_path = os.path.join(base_dir, HAND_MODEL_FILENAME)
+    face_model_path = os.path.join(base_dir, FACE_MODEL_FILENAME)
+    ensure_model_downloaded(hand_model_path, HAND_MODEL_URL)
+    ensure_model_downloaded(face_model_path, FACE_MODEL_URL)
+
+    hand_landmarker = mp_vision.HandLandmarker.create_from_options(
+        mp_vision.HandLandmarkerOptions(
+            base_options=BaseOptions(model_asset_path=hand_model_path),
+            running_mode=mp_vision.RunningMode.VIDEO,
+            num_hands=1,
+            min_hand_detection_confidence=0.6,
+            min_hand_presence_confidence=0.5,
+            min_tracking_confidence=0.5,
+        )
     )
-    landmarker = mp_vision.HandLandmarker.create_from_options(options)
+    face_landmarker = mp_vision.FaceLandmarker.create_from_options(
+        mp_vision.FaceLandmarkerOptions(
+            base_options=BaseOptions(model_asset_path=face_model_path),
+            running_mode=mp_vision.RunningMode.VIDEO,
+            num_faces=1,
+            min_face_detection_confidence=0.5,
+            min_face_presence_confidence=0.5,
+            min_tracking_confidence=0.5,
+        )
+    )
 
     screen_w, screen_h = pyautogui.size()
     cursor = SmoothedCursor(screen_w, screen_h)
     gestures = GestureStateMachine()
+    gaze_smoother = GazeSmoother()
+    blink_clicker = BlinkClicker()
+    gaze_calibration = None  # (coeff_x, coeff_y) once calibrated
 
+    mode = MODE_HAND
     control_enabled = False
     hand_was_present = False
     last_raw_pos = None
+    face_scan_enabled = True
 
     cap = cv2.VideoCapture(0)
     if not cap.isOpened():
         print("[error] Could not open webcam.")
         return
 
-    print("Press 'c' to toggle control, 'q' to quit. Open palm ~1s also toggles control.")
+    print("'m' switch HAND/EYE mode, 'g' calibrate gaze (eye mode), "
+          "'c' toggle hand control, 's' toggle face-scan HUD (eye mode), 'q' quit.")
     start_time = time.time()
 
     try:
@@ -355,80 +594,120 @@ def main():
             mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
             timestamp_ms = int((time.time() - start_time) * 1000)
             now = time.time()
-
-            result = landmarker.detect_for_video(mp_image, timestamp_ms)
             h, w, _ = frame.shape
-            status_text = "No hand detected"
+            status_text = ""
 
-            hand_present = bool(result.hand_landmarks)
+            if mode == MODE_HAND:
+                result = hand_landmarker.detect_for_video(mp_image, timestamp_ms)
+                hand_present = bool(result.hand_landmarks)
+                status_text = "No hand detected"
 
-            if hand_present and not hand_was_present:
-                # hand just reappeared -- clear stale state, avoid a jump
-                cursor.reset()
-                gestures.reset_on_hand_lost()
-                last_raw_pos = None
-            elif not hand_present and hand_was_present:
-                gestures.reset_on_hand_lost()
+                if hand_present and not hand_was_present:
+                    cursor.reset()
+                    gestures.reset_on_hand_lost()
+                    last_raw_pos = None
+                elif not hand_present and hand_was_present:
+                    gestures.reset_on_hand_lost()
 
-            if hand_present:
-                landmarks = result.hand_landmarks[0]
-                confidence = 1.0
-                if result.handedness and result.handedness[0]:
-                    confidence = result.handedness[0][0].score
+                if hand_present:
+                    landmarks = result.hand_landmarks[0]
+                    confidence = 1.0
+                    if result.handedness and result.handedness[0]:
+                        confidence = result.handedness[0][0].score
 
-                pts = [(int(lm.x * w), int(lm.y * h)) for lm in landmarks]
-                for a, b in HAND_CONNECTIONS:
-                    cv2.line(frame, pts[a], pts[b], (0, 200, 0), 2)
-                for p in pts:
-                    cv2.circle(frame, p, 4, (0, 255, 0), -1)
+                    pts = [(int(lm.x * w), int(lm.y * h)) for lm in landmarks]
+                    for a, b in HAND_CONNECTIONS:
+                        cv2.line(frame, pts[a], pts[b], (0, 200, 0), 2)
+                    for p in pts:
+                        cv2.circle(frame, p, 4, (0, 255, 0), -1)
 
-                index_tip = landmarks[INDEX_TIP]
-                raw_x, raw_y = index_tip.x, index_tip.y
+                    index_tip = landmarks[INDEX_TIP]
+                    raw_x, raw_y = index_tip.x, index_tip.y
+                    jump = 0.0 if last_raw_pos is None else (
+                        (raw_x - last_raw_pos[0]) ** 2 + (raw_y - last_raw_pos[1]) ** 2
+                    ) ** 0.5
+                    unreliable = confidence < MIN_CONFIDENCE or (last_raw_pos is not None and jump > MAX_JUMP_PER_FRAME)
 
-                if last_raw_pos is None:
-                    jump = 0.0
+                    if unreliable:
+                        status_text = "Low confidence -- holding position"
+                    else:
+                        last_raw_pos = (raw_x, raw_y)
+                        pose = compute_hand_pose(landmarks)
+                        cv2.circle(frame, pts[INDEX_TIP], 10, (0, 165, 255), -1)
+
+                        if control_enabled and not pose.is_fist:
+                            screen_x, screen_y = cursor.update(raw_x, raw_y)
+                            try:
+                                pyautogui.moveTo(screen_x, screen_y, _pause=False)
+                            except pyautogui.FailSafeException:
+                                print("[safety] Cursor hit a screen corner -- control disabled.")
+                                control_enabled = False
+                                cursor.reset()
+
+                        control_enabled, status_text = gestures.process(pose, control_enabled, now, raw_x, raw_y)
+
+                cv2.rectangle(
+                    frame,
+                    (int(ZONE_X_MIN * w), int(ZONE_Y_MIN * h)),
+                    (int(ZONE_X_MAX * w), int(ZONE_Y_MAX * h)),
+                    (255, 0, 0), 1,
+                )
+                control_status = "CONTROL: ON" if control_enabled else "CONTROL: OFF"
+                color = (0, 255, 0) if control_enabled else (0, 0, 255)
+
+            else:  # MODE_EYE
+                result = face_landmarker.detect_for_video(mp_image, timestamp_ms)
+                face_present = bool(result.face_landmarks)
+
+                if not face_present:
+                    status_text = "No face detected"
                 else:
-                    jump = ((raw_x - last_raw_pos[0]) ** 2 + (raw_y - last_raw_pos[1]) ** 2) ** 0.5
+                    landmarks = result.face_landmarks[0]
 
-                unreliable = confidence < MIN_CONFIDENCE or (last_raw_pos is not None and jump > MAX_JUMP_PER_FRAME)
+                    if face_scan_enabled:
+                        draw_face_scan_overlay(frame, landmarks, w, h, now - start_time)
 
-                if unreliable:
-                    status_text = "Low confidence -- holding position"
-                else:
-                    last_raw_pos = (raw_x, raw_y)
-                    pose = compute_hand_pose(landmarks)
-                    cv2.circle(frame, pts[INDEX_TIP], 10, (0, 165, 255), -1)
+                    if gaze_calibration is None:
+                        status_text = "Not calibrated -- press 'g' to calibrate"
+                    else:
+                        for i in (RIGHT_IRIS_CENTER, LEFT_IRIS_CENTER):
+                            p = landmarks[i]
+                            cv2.circle(frame, (int(p.x * w), int(p.y * h)), 4, (0, 165, 255), -1)
 
-                    if control_enabled and not pose.is_fist:
-                        screen_x, screen_y = cursor.update(raw_x, raw_y)
+                        gx, gy = compute_gaze_ratio(landmarks)
+                        coeff_x, coeff_y = gaze_calibration
+                        raw_screen_x, raw_screen_y = apply_gaze_affine(coeff_x, coeff_y, gx, gy)
+                        smooth_x, smooth_y = gaze_smoother.update(raw_screen_x, raw_screen_y)
+                        smooth_x = min(max(smooth_x, 0), screen_w - 1)
+                        smooth_y = min(max(smooth_y, 0), screen_h - 1)
+
                         try:
-                            pyautogui.moveTo(screen_x, screen_y, _pause=False)
+                            pyautogui.moveTo(int(smooth_x), int(smooth_y), _pause=False)
                         except pyautogui.FailSafeException:
-                            print("[safety] Cursor hit a screen corner -- control disabled.")
-                            control_enabled = False
-                            cursor.reset()
+                            print("[safety] Cursor hit a screen corner.")
 
-                    control_enabled, status_text = gestures.process(pose, control_enabled, now, raw_x, raw_y)
+                        ear = (eye_aspect_ratio(landmarks, RIGHT_EAR_IDXS) +
+                               eye_aspect_ratio(landmarks, LEFT_EAR_IDXS)) / 2.0
+                        clicked = blink_clicker.update(ear, now)
+                        status_text = "BLINK CLICK" if clicked else f"Gazing (EAR {ear:.2f})"
 
-            cv2.rectangle(
-                frame,
-                (int(ZONE_X_MIN * w), int(ZONE_Y_MIN * h)),
-                (int(ZONE_X_MAX * w), int(ZONE_Y_MAX * h)),
-                (255, 0, 0), 1,
-            )
+                control_status = "MODE: EYE" + (" (calibrated)" if gaze_calibration else " (not calibrated)")
+                control_status += " | SCAN HUD ON" if face_scan_enabled else " | SCAN HUD OFF"
+                color = (0, 255, 0) if gaze_calibration else (0, 0, 255)
 
-            control_status = "CONTROL: ON" if control_enabled else "CONTROL: OFF"
-            color = (0, 255, 0) if control_enabled else (0, 0, 255)
-            cv2.putText(frame, control_status, (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.9, color, 2)
+            cv2.putText(frame, f"[{mode}] {control_status}", (20, 40),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.8, color, 2)
             cv2.putText(frame, status_text, (20, 75), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 220, 255), 2)
             cv2.putText(
                 frame,
-                "pinch=click/drag  thumb+middle=right-click  2-finger spread=scroll  fist=pause  palm 1s=toggle",
-                (10, 470), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (200, 200, 200), 1,
+                "'m' switch mode  |  hand: pinch=click/drag fist=pause palm-hold=toggle  |  "
+                "eye: 'g' calibrate, blink=click, 's' scan HUD",
+                (10, 470), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (200, 200, 200), 1,
             )
 
-            cv2.imshow("Hand Cursor Controller", frame)
-            hand_was_present = hand_present
+            cv2.imshow("Hand + Eye Cursor Controller", frame)
+            if mode == MODE_HAND:
+                hand_was_present = hand_present
 
             key = cv2.waitKey(1) & 0xFF
             if key == ord("q"):
@@ -437,11 +716,32 @@ def main():
                 control_enabled = not control_enabled
                 cursor.reset()
                 gestures.reset_on_hand_lost()
-                print(f"[info] Cursor control {'ENABLED' if control_enabled else 'DISABLED'}")
+                print(f"[info] Hand control {'ENABLED' if control_enabled else 'DISABLED'}")
+            elif key == ord("m"):
+                if gestures.dragging:
+                    pyautogui.mouseUp(button="left")
+                    gestures.dragging = False
+                mode = MODE_EYE if mode == MODE_HAND else MODE_HAND
+                cursor.reset()
+                gaze_smoother.reset()
+                print(f"[info] Switched to {mode} mode")
+            elif key == ord("g") and mode == MODE_EYE:
+                print("[info] Starting calibration -- look at each dot as it appears.")
+                fit = run_calibration(cap, face_landmarker, screen_w, screen_h, start_time)
+                if fit is not None:
+                    gaze_calibration = fit
+                    gaze_smoother.reset()
+                    print("[info] Calibration complete.")
+                else:
+                    print("[info] Calibration cancelled or failed.")
+            elif key == ord("s") and mode == MODE_EYE:
+                face_scan_enabled = not face_scan_enabled
+                print(f"[info] Face-scan HUD {'ENABLED' if face_scan_enabled else 'DISABLED'}")
     finally:
         if gestures.dragging:
             pyautogui.mouseUp(button="left")
-        landmarker.close()
+        hand_landmarker.close()
+        face_landmarker.close()
         cap.release()
         cv2.destroyAllWindows()
 
