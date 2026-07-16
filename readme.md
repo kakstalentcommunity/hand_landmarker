@@ -272,10 +272,10 @@ Add screenshots or a GIF here showing:
 
 Example:
 
-```
+
 ![alt text](image.png)
 ![alt text](image-1.png)
-```
+
 
 ---
 
