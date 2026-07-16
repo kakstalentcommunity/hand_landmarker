@@ -273,7 +273,8 @@ Add screenshots or a GIF here showing:
 Example:
 
 ```
-docs/demo.gif
+![alt text](image.png)
+![alt text](image-1.png)
 ```
 
 ---
@@ -292,5 +293,3 @@ If you'd like to improve the project:
 ---
 
 ⭐ If you found this project useful, consider giving it a star on GitHub!
-![alt text](image.png)
-![alt text](image-1.png)
