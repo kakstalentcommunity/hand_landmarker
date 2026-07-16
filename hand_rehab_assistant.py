@@ -1,5 +1,5 @@
 """
-Hand + Eye Cursor Controller (v4 -- adds a face-scan HUD overlay)
+Hand + Eye Cursor Controller (v6 -- face-mesh HUD without legacy mp.solutions)
 =====================================================================
 Two independent control modes, switched with 'm' (not run simultaneously,
 since fusing two trackers on one webcam feed would fight over the cursor
@@ -14,23 +14,46 @@ and cost more compute for no real benefit):
     Open palm held ~1s      -> toggle control on/off
     Fast flick L/R/Up       -> back / forward / task view
 
-  EYE MODE -- gaze + blink, now with an optional face-scan HUD:
+  EYE MODE -- gaze + blink, now with a fuller face-mesh HUD:
     Press 'g' to calibrate (5-point, fullscreen dots -- look at each one).
     After calibration, gaze moves the cursor and a blink clicks.
-    Press 's' to toggle a sci-fi "face scan" overlay (mesh + tracking
-    brackets) drawn from the same face landmarks already being used for
-    gaze -- purely cosmetic, no extra tracking or identification is done.
     This is a genuinely different accuracy tier than hand tracking: a
     webcam-only gaze estimate (no IR illumination like dedicated eye
     trackers use) is coarse compared to pixel-precise hand tracking, so
     treat this as an accessibility-focused option, not a replacement.
 
+  FACE-MESH HUD -- press 's' to toggle at any time, in either mode.
+    Drawn from face landmarks that are detected every frame regardless
+    of which control mode is active -- purely cosmetic, no extra
+    tracking or identification is done. In EYE mode this reuses the
+    same landmarks already driving gaze; in HAND mode the face
+    landmarker just runs alongside the hand landmarker so the overlay
+    can still show up while you're moving the cursor with your hand.
+    The overlay layers three pieces:
+      - a thin, translucent tessellation, generated at runtime via
+        Delaunay triangulation of the detected landmark points (no
+        dependency on mediapipe's legacy `mp.solutions` connection
+        tables, which were removed from recent mediapipe pip releases)
+      - bold contour lines (face oval, eyebrows, eyes, lips), built from
+        hardcoded, version-stable landmark-index loops
+      - iris rings (small loops around each iris landmark ring) plus a
+        center dot on each iris
+
 Keyboard: 'm' switch mode, 'g' calibrate (eye mode), 'c' toggle hand
-control, 's' toggle face-scan HUD (eye mode), 'q' quit.
+control, 's' toggle face-mesh HUD (either mode), 'q' quit.
 
 Requirements
 ------------
     pip install opencv-python mediapipe pyautogui numpy
+
+Note on mediapipe versions
+---------------------------
+    Recent mediapipe pip releases (roughly 0.10.14+) dropped the legacy
+    `mp.solutions` API entirely -- only the newer Tasks API
+    (HandLandmarker / FaceLandmarker, used throughout this script) is
+    shipped. The face-mesh HUD below was rewritten to not depend on
+    `mp.solutions.face_mesh` at all, so it works on any mediapipe version
+    that has the Tasks API (which is all versions currently on PyPI).
 """
 
 import os
@@ -88,6 +111,22 @@ LEFT_EYE_TOP, LEFT_EYE_BOTTOM = 386, 374
 LEFT_IRIS_CENTER = 473
 LEFT_EAR_IDXS = [362, 385, 387, 263, 373, 380]
 
+# --- hardcoded landmark index groups for the face-mesh HUD contours/iris
+# rings. These are the standard MediaPipe face-mesh topology indices --
+# stable across versions -- kept here directly since recent mediapipe pip
+# releases no longer expose them via the legacy `mp.solutions` API. ---
+FACE_OVAL_IDXS = [10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288,
+                  397, 365, 379, 378, 400, 377, 152, 148, 176, 149, 150, 136,
+                  172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109]
+LEFT_EYE_LOOP_IDXS = [33, 7, 163, 144, 145, 153, 154, 155, 133, 173, 157, 158, 159, 160, 161, 246]
+RIGHT_EYE_LOOP_IDXS = [362, 382, 381, 380, 374, 373, 390, 249, 263, 466, 388, 387, 386, 385, 384, 398]
+LEFT_EYEBROW_IDXS = [276, 283, 282, 295, 285, 300, 293, 334, 296, 336]
+RIGHT_EYEBROW_IDXS = [46, 53, 52, 65, 55, 70, 63, 105, 66, 107]
+LIPS_OUTER_IDXS = [61, 146, 91, 181, 84, 17, 314, 405, 321, 375, 291,
+                    409, 270, 269, 267, 0, 37, 39, 40, 185]
+IRIS_LOOP_LEFT_IDXS = [474, 475, 476, 477]
+IRIS_LOOP_RIGHT_IDXS = [469, 470, 471, 472]
+
 # --- active zone (normalized 0-1 camera coords) mapped to full screen -- hand mode ---
 ZONE_X_MIN, ZONE_X_MAX = 0.15, 0.85
 ZONE_Y_MIN, ZONE_Y_MAX = 0.15, 0.85
@@ -113,13 +152,28 @@ EAR_BLINK_THRESHOLD = 0.19
 BLINK_MIN_CLOSED_FRAMES = 2
 BLINK_CLICK_COOLDOWN = 0.6
 
-# --- face-scan HUD tuning (purely cosmetic overlay, no new tracking) ---
-FACE_SCAN_MESH_COLOR = (255, 200, 80)      # BGR, light cyan-ish blue like the reference look
+# --- face-mesh HUD tuning (purely cosmetic overlay, no new tracking) ---
 FACE_SCAN_BRACKET_COLOR = (255, 170, 0)
 FACE_SCAN_BRACKET_MARGIN = 0.12            # extra space around face bbox, as a fraction of bbox size
 FACE_SCAN_BRACKET_LEN_FRAC = 0.18          # each corner bracket arm length, as a fraction of bbox size
-FACE_SCAN_MESH_THICKNESS = 1
 FACE_SCAN_SCAN_LINE_PERIOD = 2.2           # seconds for the sweeping scan-line to cross the face once
+
+# full-point tessellation: thin, translucent, drawn underneath everything else.
+# Generated at runtime via Delaunay triangulation (see _delaunay_tessellation_edges)
+# rather than a fixed MediaPipe connection table.
+FACE_MESH_TESSELLATION_COLOR = (255, 200, 80)   # BGR, light cyan-ish blue like the reference look
+FACE_MESH_TESSELLATION_THICKNESS = 1
+FACE_MESH_TESSELLATION_ALPHA = 0.35
+
+# feature contours (face oval, eyebrows, eyes, lips): bold, drawn on top so
+# the key features read clearly through the tessellation
+FACE_MESH_CONTOUR_COLOR = (80, 220, 255)
+FACE_MESH_CONTOUR_THICKNESS = 2
+
+# iris rings: small ring + center dot per eye
+FACE_MESH_IRIS_COLOR = (0, 255, 255)
+FACE_MESH_IRIS_THICKNESS = 2
+FACE_MESH_IRIS_CENTER_RADIUS = 3
 
 MODE_HAND, MODE_EYE = "HAND", "EYE"
 
@@ -466,29 +520,79 @@ def run_calibration(cap, face_landmarker, screen_w, screen_h, start_time):
 
 
 # ============================================================================
-# FACE-SCAN HUD (cosmetic overlay -- reuses the face landmarks that already
+# FACE-MESH HUD (cosmetic overlay -- reuses the face landmarks that already
 # drive gaze tracking above; adds no new tracking, storage, or identification)
+#
+# This no longer depends on mediapipe's legacy `mp.solutions.face_mesh`
+# connection tables (removed from recent mediapipe pip releases). Contours
+# and iris rings are built from the hardcoded index loops defined near the
+# top of this file; the full tessellation is generated at runtime via
+# Delaunay triangulation, which needs no fixed topology table at all.
 # ============================================================================
 
-_FACE_MESH_CONNECTIONS = None
+_FACE_MESH_CONNECTION_SETS = None
 
 
-def _get_face_mesh_connections():
-    """Lazily fetch MediaPipe's built-in mesh edge list (legacy solutions
-    API) so we don't have to hand-maintain a 400+ edge list ourselves."""
-    global _FACE_MESH_CONNECTIONS
-    if _FACE_MESH_CONNECTIONS is None:
-        try:
-            _FACE_MESH_CONNECTIONS = list(mp.solutions.face_mesh.FACEMESH_TESSELATION)
-        except Exception:
-            _FACE_MESH_CONNECTIONS = []
-    return _FACE_MESH_CONNECTIONS
+def _loop_edges(idxs):
+    """Turns an ordered list of landmark indices into a closed loop of
+    (a, b) index pairs, e.g. [1, 2, 3] -> [(1, 2), (2, 3), (3, 1)]."""
+    return [(idxs[i], idxs[(i + 1) % len(idxs)]) for i in range(len(idxs))]
+
+
+def _get_face_mesh_connection_sets():
+    """Builds the contour and iris-ring edge lists once, from the
+    hardcoded landmark-index loops -- stable across mediapipe versions."""
+    global _FACE_MESH_CONNECTION_SETS
+    if _FACE_MESH_CONNECTION_SETS is None:
+        contour_edges = (
+            _loop_edges(FACE_OVAL_IDXS)
+            + _loop_edges(LEFT_EYE_LOOP_IDXS)
+            + _loop_edges(RIGHT_EYE_LOOP_IDXS)
+            + _loop_edges(LEFT_EYEBROW_IDXS)
+            + _loop_edges(RIGHT_EYEBROW_IDXS)
+            + _loop_edges(LIPS_OUTER_IDXS)
+        )
+        iris_edges = _loop_edges(IRIS_LOOP_LEFT_IDXS) + _loop_edges(IRIS_LOOP_RIGHT_IDXS)
+        _FACE_MESH_CONNECTION_SETS = {"contours": contour_edges, "irises": iris_edges}
+    return _FACE_MESH_CONNECTION_SETS
+
+
+def _delaunay_tessellation_edges(pts, w, h):
+    """Builds the full translucent tessellation at runtime via Delaunay
+    triangulation of the detected landmark points. Returns a list of
+    ((x1, y1), (x2, y2)) point pairs -- unlike the contour/iris sets
+    above, these are raw pixel coordinates, not landmark indices, since
+    triangulation doesn't preserve a fixed index-based topology."""
+    rect = (0, 0, w, h)
+    subdiv = cv2.Subdiv2D(rect)
+    valid_pts = [p for p in pts if 0 <= p[0] < w and 0 <= p[1] < h]
+    if len(valid_pts) < 4:
+        return []
+    for p in valid_pts:
+        subdiv.insert(p)
+    edges = []
+    for tri in subdiv.getTriangleList():
+        a = (int(tri[0]), int(tri[1]))
+        b = (int(tri[2]), int(tri[3]))
+        c = (int(tri[4]), int(tri[5]))
+        edges.extend([(a, b), (b, c), (c, a)])
+    return edges
 
 
 def draw_face_scan_overlay(frame, landmarks, w, h, elapsed):
-    """Draws a sci-fi 'face scan' HUD: a translucent mesh over the face and
-    animated tracking brackets around its bounding box. Purely visual --
-    it does not compute or store any identity/biometric embedding."""
+    """Draws a face-mesh HUD in three layers, all sourced from the same
+    landmarks already used for gaze -- purely visual, no identity/biometric
+    embedding is computed or stored:
+
+      1. tessellation -- Delaunay-triangulated at runtime, thin and
+         alpha-blended so it reads as a translucent scan pattern
+      2. contours -- bold lines for face oval, eyebrows, eyes, and lips,
+         drawn on top so the key features are legible
+      3. iris rings -- a ring around each iris plus a center dot
+
+    Corner tracking brackets and a sweeping scan-line are added around
+    the face bounding box for the sci-fi "scan in progress" feel.
+    """
     xs = [lm.x * w for lm in landmarks]
     ys = [lm.y * h for lm in landmarks]
     x_min, x_max = min(xs), max(xs)
@@ -502,14 +606,34 @@ def draw_face_scan_overlay(frame, landmarks, w, h, elapsed):
     x_min, y_min = max(0, int(x_min)), max(0, int(y_min))
     x_max, y_max = min(w - 1, int(x_max)), min(h - 1, int(y_max))
 
-    # mesh, drawn onto an overlay and alpha-blended so it reads as a
-    # translucent scan pattern rather than a solid wireframe
-    overlay = frame.copy()
+    connection_sets = _get_face_mesh_connection_sets()
     pts = [(int(lm.x * w), int(lm.y * h)) for lm in landmarks]
-    for a, b in _get_face_mesh_connections():
+
+    # 1. tessellation -- drawn onto an overlay and alpha-blended so it
+    # reads as a translucent scan pattern rather than a solid wireframe
+    overlay = frame.copy()
+    for (x1, y1), (x2, y2) in _delaunay_tessellation_edges(pts, w, h):
+        cv2.line(overlay, (x1, y1), (x2, y2), FACE_MESH_TESSELLATION_COLOR,
+                  FACE_MESH_TESSELLATION_THICKNESS, cv2.LINE_AA)
+    cv2.addWeighted(overlay, FACE_MESH_TESSELLATION_ALPHA, frame, 1 - FACE_MESH_TESSELLATION_ALPHA, 0, dst=frame)
+
+    # 2. contours -- bold, drawn straight onto the frame (not blended) so
+    # the face oval / eyebrows / eyes / lips stand out clearly
+    for a, b in connection_sets["contours"]:
         if a < len(pts) and b < len(pts):
-            cv2.line(overlay, pts[a], pts[b], FACE_SCAN_MESH_COLOR, FACE_SCAN_MESH_THICKNESS, cv2.LINE_AA)
-    cv2.addWeighted(overlay, 0.35, frame, 0.65, 0, dst=frame)
+            cv2.line(frame, pts[a], pts[b], FACE_MESH_CONTOUR_COLOR,
+                      FACE_MESH_CONTOUR_THICKNESS, cv2.LINE_AA)
+
+    # 3. iris rings -- ring around each iris plus a small center dot on
+    # each iris landmark
+    for a, b in connection_sets["irises"]:
+        if a < len(pts) and b < len(pts):
+            cv2.line(frame, pts[a], pts[b], FACE_MESH_IRIS_COLOR,
+                      FACE_MESH_IRIS_THICKNESS, cv2.LINE_AA)
+    for iris_idx in (RIGHT_IRIS_CENTER, LEFT_IRIS_CENTER):
+        if iris_idx < len(pts):
+            cv2.circle(frame, pts[iris_idx], FACE_MESH_IRIS_CENTER_RADIUS,
+                        FACE_MESH_IRIS_COLOR, -1, cv2.LINE_AA)
 
     # corner tracking brackets, like a camera autofocus / scan-lock reticle
     arm = int(max(bw, bh) * FACE_SCAN_BRACKET_LEN_FRAC)
@@ -579,7 +703,7 @@ def main():
         return
 
     print("'m' switch HAND/EYE mode, 'g' calibrate gaze (eye mode), "
-          "'c' toggle hand control, 's' toggle face-scan HUD (eye mode), 'q' quit.")
+          "'c' toggle hand control, 's' toggle face-mesh HUD (either mode), 'q' quit.")
     start_time = time.time()
 
     try:
@@ -596,6 +720,13 @@ def main():
             now = time.time()
             h, w, _ = frame.shape
             status_text = ""
+
+            # Face landmarks are detected every frame regardless of control
+            # mode, so the face-mesh HUD can be toggled on in HAND mode too.
+            face_result = face_landmarker.detect_for_video(mp_image, timestamp_ms)
+            face_landmarks = face_result.face_landmarks[0] if face_result.face_landmarks else None
+            if face_landmarks is not None and face_scan_enabled:
+                draw_face_scan_overlay(frame, face_landmarks, w, h, now - start_time)
 
             if mode == MODE_HAND:
                 result = hand_landmarker.detect_for_video(mp_image, timestamp_ms)
@@ -653,19 +784,16 @@ def main():
                     (255, 0, 0), 1,
                 )
                 control_status = "CONTROL: ON" if control_enabled else "CONTROL: OFF"
+                control_status += " | MESH HUD ON" if face_scan_enabled else " | MESH HUD OFF"
                 color = (0, 255, 0) if control_enabled else (0, 0, 255)
 
             else:  # MODE_EYE
-                result = face_landmarker.detect_for_video(mp_image, timestamp_ms)
-                face_present = bool(result.face_landmarks)
+                face_present = face_landmarks is not None
 
                 if not face_present:
                     status_text = "No face detected"
                 else:
-                    landmarks = result.face_landmarks[0]
-
-                    if face_scan_enabled:
-                        draw_face_scan_overlay(frame, landmarks, w, h, now - start_time)
+                    landmarks = face_landmarks
 
                     if gaze_calibration is None:
                         status_text = "Not calibrated -- press 'g' to calibrate"
@@ -692,7 +820,7 @@ def main():
                         status_text = "BLINK CLICK" if clicked else f"Gazing (EAR {ear:.2f})"
 
                 control_status = "MODE: EYE" + (" (calibrated)" if gaze_calibration else " (not calibrated)")
-                control_status += " | SCAN HUD ON" if face_scan_enabled else " | SCAN HUD OFF"
+                control_status += " | MESH HUD ON" if face_scan_enabled else " | MESH HUD OFF"
                 color = (0, 255, 0) if gaze_calibration else (0, 0, 255)
 
             cv2.putText(frame, f"[{mode}] {control_status}", (20, 40),
@@ -701,7 +829,7 @@ def main():
             cv2.putText(
                 frame,
                 "'m' switch mode  |  hand: pinch=click/drag fist=pause palm-hold=toggle  |  "
-                "eye: 'g' calibrate, blink=click, 's' scan HUD",
+                "eye: 'g' calibrate, blink=click  |  's' mesh HUD (either mode)",
                 (10, 470), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (200, 200, 200), 1,
             )
 
@@ -734,9 +862,9 @@ def main():
                     print("[info] Calibration complete.")
                 else:
                     print("[info] Calibration cancelled or failed.")
-            elif key == ord("s") and mode == MODE_EYE:
+            elif key == ord("s"):
                 face_scan_enabled = not face_scan_enabled
-                print(f"[info] Face-scan HUD {'ENABLED' if face_scan_enabled else 'DISABLED'}")
+                print(f"[info] Face-mesh HUD {'ENABLED' if face_scan_enabled else 'DISABLED'}")
     finally:
         if gestures.dragging:
             pyautogui.mouseUp(button="left")
